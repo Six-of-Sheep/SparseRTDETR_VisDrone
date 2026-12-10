@@ -53,7 +53,8 @@ def features(demand, gx, gy, rdef):
 def outcomes(gt, classes, scores, boxes):
     if not len(gt["classes"]) or not len(classes):
         return np.zeros(len(gt["classes"]), dtype=bool), 0.0
-    xyxy = gt["boxes"]
+    xyxy = np.asarray(gt["boxes"], dtype=np.float64)
+    boxes = np.asarray(boxes, dtype=np.float64)
     intersection = np.clip(
         np.minimum(xyxy[:, None, 2:], boxes[None, :, 2:])
         - np.maximum(xyxy[:, None, :2], boxes[None, :, :2]), 0, None,
