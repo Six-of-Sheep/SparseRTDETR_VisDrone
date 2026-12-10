@@ -174,9 +174,9 @@ def summarize_timing(rows):
             "deployment_route_arithmetic_timed": False}
 
 
-def analyze(contract, root):
+def analyze(contract, root, *, rows_path=None):
     selected = json.loads(Path(contract["sample"]["path"]).read_bytes())["rows"]
-    with (root / "ROWS_022.jsonl").open(encoding="utf-8") as handle:
+    with (rows_path or (root / "ROWS_022.jsonl")).open(encoding="utf-8") as handle:
         rows = [json.loads(line) for line in handle]
     verify_rows(rows, selected, contract)
     groups = [r["group_id"] for r in rows]
