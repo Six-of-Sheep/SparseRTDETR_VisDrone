@@ -30,6 +30,9 @@ def cache_replay(c):
     before_sha = _state_dict_sha256(before)
     if before_sha != c["m1_state_sha256"] or loaded["pin"] != c["m1_ema"]:
         raise ValueError("CPU audit loaded a different frozen EMA identity")
+    cache.set_resolution(tuple(c["canvas"]["L"]))
+    canonical_l = model.state_dict()
+    canonical_l_sha = _state_dict_sha256(canonical_l)
     for i in range(c["max_formal_forwards"] // 4):
         order = c["arms_per_image"]
         pivot = i % 4
@@ -48,7 +51,7 @@ def cache_replay(c):
     full_after_sha = _state_dict_sha256(after)
     cache.set_resolution(tuple(c["canvas"]["L"]))
     restored = _state_dict_sha256(model.state_dict())
-    if changed & params or learned_before_sha != learned_after_sha or restored != before_sha:
+    if changed & params or learned_before_sha != learned_after_sha or restored != canonical_l_sha:
         raise ValueError("CPU cache replay failed to isolate the expected resolution buffers")
     return {
         "status": "REPRODUCED_CLOSING_CHECK_FAILURE_WITH_CACHE_ONLY_CPU_REPLAY",
@@ -56,7 +59,9 @@ def cache_replay(c):
         "cuda_visible": False,
         "initial_full_state_sha256": before_sha,
         "terminal_H_full_state_sha256_CPU_REPLAY": full_after_sha,
+        "first_canonical_L_full_state_sha256_CPU_REPLAY": canonical_l_sha,
         "restored_L_full_state_sha256_CPU_REPLAY": restored,
+        "canonical_L_equals_checkpoint_full_state": restored == before_sha,
         "nonresolution_state_sha256_before_CPU_REPLAY": learned_before_sha,
         "nonresolution_state_sha256_after_CPU_REPLAY": learned_after_sha,
         "changed_cache_tensor_shapes": {k: [list(before[k].shape), list(after[k].shape)] for k in sorted(changed)},
