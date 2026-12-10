@@ -3,6 +3,7 @@ import argparse
 import hashlib
 import io
 import json
+import os
 from pathlib import Path
 import sys
 import time
@@ -12,7 +13,7 @@ from PIL import Image
 import torch
 from torchvision.transforms.v2 import functional as TF
 
-from contract import load_checked
+from contract import campaign_size, load_checked
 from selection import compact, digest, write_json
 
 
@@ -103,7 +104,7 @@ def score(candidates, gt, ignore_input):
     if not np.array_equal(hits, legacy_iou >= 0.75):
         raise ValueError("Strict score differs from the 021 endpoint")
     retained = np.array([
-        primary._ignored_fraction(*ignore_input, tuple(box)) < 0.5 for box in boxes
+        primary._ignored_fraction(*ignore_input, tuple(p["bbox_xyxy"])) < 0.5 for p in candidates
     ])
     filtered_hits, _ = outcomes(gt, classes[retained], scores[retained], boxes[retained])
     return {
@@ -277,7 +278,7 @@ class Runtime:
         })
 
     @torch.inference_mode()
-    def process_row(self, row, inputs, ordinal):
+    def process_row(self, row, inputs, ordinal, output):
         from sparse_rtdetr.r0.evaluation import rank_candidates
 
         times = {}
@@ -296,7 +297,7 @@ class Runtime:
         plan, device_plan, xf, demand_h = self.geometry(x, times)
         times["shared_wall_decode_through_preprocessing"] = (time.perf_counter() - start) * 1000
         observed_plan_sha = node_digest(plan)
-        arm_stats, passes, quartet = {}, {}, {}
+        quartet = {}
         # Cycle the order within each quartet to distribute executor order effects.
         arms = self.c["arms_per_image"]
         offset = ordinal % len(arms)
@@ -314,33 +315,64 @@ class Runtime:
             quartet[arm] = candidates
             times[arm] = arm_time
         times["quartet_wall_decode_to_top600"] = (time.perf_counter() - pipeline_start) * 1000
-        gt, ignore, gt_counts = take_small_ground_truth(row, ann_bytes)
-        for arm, candidates in quartet.items():
-            start = time.perf_counter()
-            arm_stats[arm], passes[arm] = score(candidates, gt, ignore)
-            times[arm]["cpu_score"] = (time.perf_counter() - start) * 1000
-        if node_digest(device_plan) != observed_plan_sha:
-            raise ValueError("F normalized nodes changed between scales")
-        for warp in "IF":
-            l, h = passes[warp+"L"], passes[warp+"H"]
-            xf[warp]["H_added"] = int((h & ~l).sum())
-            xf[warp]["H_lost"] = int((l & ~h).sum())
-            xf[warp]["delta_hits"] = int(h.sum() - l.sum())
-            xf[warp]["delta_soft"] = arm_stats[warp+"H"]["soft_sum"] - arm_stats[warp+"L"]["soft_sum"]
-        return {
+        # Keep one complete quartet for CPU recovery if scoring stops.
+        packet = {
             "stable_image_id": row["stable_image_id"],
-            "group_id": row["group_id"],
-            "fold": row["fold"],
-            "n_small": len(gt["classes"]),
-            "gt_counts": gt_counts,
-            "sample_sha256": inputs["image"]["sha256"],
-            "annotation_sha256": inputs["annotation"]["sha256"],
+            "contract_sha256": self.c["contract_sha256"],
+            "access": inputs,
             "F_node_sha256": observed_plan_sha,
             "F_is_identity": bool(plan.identity.all()),
-            "arms": arm_stats,
             "warp": xf,
             "timing_ms": times,
+            "candidates": quartet,
         }
+        pending = output / "PENDING_QUARTET_022.json"
+        work = pending.with_suffix(".tmp")
+        payload = compact(packet) + b"\n"
+        if len(payload) > self.c["max_pending_quartet_bytes"] or pending.exists():
+            raise ValueError("Invalid pending quartet file size or identity")
+        with work.open("xb") as handle:
+            handle.write(payload)
+            handle.flush()
+            os.fsync(handle.fileno())
+        os.replace(work, pending)
+        if node_digest(device_plan) != observed_plan_sha:
+            raise ValueError("F normalized nodes changed between scales")
+        return score_quartet(row, ann_bytes, packet)
+
+
+def score_quartet(row, ann_bytes, packet):
+    if packet["stable_image_id"] != row["stable_image_id"]:
+        raise ValueError("Quartet image identity mismatch")
+    gt, ignore, gt_counts = take_small_ground_truth(row, ann_bytes)
+    arm_stats, passes = {}, {}
+    times = packet["timing_ms"]
+    xf = packet["warp"]
+    for arm, candidates in packet["candidates"].items():
+        start = time.perf_counter()
+        arm_stats[arm], passes[arm] = score(candidates, gt, ignore)
+        times[arm]["cpu_score"] = (time.perf_counter() - start) * 1000
+    for warp in "IF":
+        l, h = passes[warp+"L"], passes[warp+"H"]
+        xf[warp]["H_added"] = int((h & ~l).sum())
+        xf[warp]["H_lost"] = int((l & ~h).sum())
+        xf[warp]["delta_hits"] = int(h.sum() - l.sum())
+        xf[warp]["delta_soft"] = arm_stats[warp+"H"]["soft_sum"] - arm_stats[warp+"L"]["soft_sum"]
+    inputs = packet["access"]
+    return {
+        "stable_image_id": row["stable_image_id"],
+        "group_id": row["group_id"],
+        "fold": row["fold"],
+        "n_small": len(gt["classes"]),
+        "gt_counts": gt_counts,
+        "sample_sha256": inputs["image"]["sha256"],
+        "annotation_sha256": inputs["annotation"]["sha256"],
+        "F_node_sha256": packet["F_node_sha256"],
+        "F_is_identity": packet["F_is_identity"],
+        "arms": arm_stats,
+        "warp": xf,
+        "timing_ms": times,
+    }
 
 
 def run(c, output):
@@ -348,6 +380,10 @@ def run(c, output):
     access = json.loads(Path(c["access"]["path"]).read_bytes())
     if len(samples) * len(c["arms_per_image"]) != c["max_formal_forwards"] or len(access) != len(samples):
         raise ValueError("Invalid image limit or access manifest")
+    prior = c["prior_production"]
+    prior_formal = 0 if prior is None else prior["formal_image_forwards"]
+    if prior_formal + c["max_formal_forwards"] > c["max_campaign_formal_forwards"]:
+        raise ValueError("Production launch would exceed the cumulative detector-forward allowance")
     rt = Runtime(c)
     rt.acceptance(output)
     before = rt.forwards
@@ -358,9 +394,13 @@ def run(c, output):
                 raise TimeoutError("GPU time cap reached")
             if inputs["stable_image_id"] != row["stable_image_id"]:
                 raise ValueError("Access manifest mismatch")
-            record = rt.process_row(row, inputs, i)
+            if campaign_size(Path(c["campaign_root"])) + c["max_pending_quartet_bytes"] > c["max_new_bytes"]:
+                raise ValueError("Campaign storage cap reached")
+            record = rt.process_row(row, inputs, i, output)
             file.write(compact(record).decode() + "\n")
             file.flush()
+            os.fsync(file.fileno())
+            (output / "PENDING_QUARTET_022.json").unlink()
             if (i + 1) % 24 == 0:
                 print(f"processed {i + 1}/{len(samples)} quartets", flush=True)
     after = rt.digest_model(rt.model.state_dict())
@@ -373,6 +413,8 @@ def run(c, output):
         "ema_state_after": after,
         "demand_state_sha256": rt.demand_state,
         "formal_image_forwards": rt.forwards - before,
+        "cumulative_formal_image_forwards": prior_formal + rt.forwards - before,
+        "prior_engineering_image_forwards": 0 if prior is None else prior["engineering_image_forwards"],
         "engineering_image_forwards": before,
         "num_images": len(samples),
         "detector_updates": 0,

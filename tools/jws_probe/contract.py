@@ -5,6 +5,7 @@ import hashlib
 import json
 from pathlib import Path
 import shutil
+import subprocess
 import sys
 
 from selection import compact, digest, sample, write_json
@@ -63,9 +64,47 @@ def copy_source(historical, target):
     return manifest_pin
 
 
+def campaign_size(path):
+    size = subprocess.check_output(["du", "-s", "-B1", "--", str(path)], text=True)
+    return int(size.split()[0])
+
+
+def prior_attempt(attempt, formal_forwards):
+    if attempt is None:
+        return None
+    exit_path = attempt / "EXIT_022.txt"
+    fields = dict(line.split("=", 1) for line in exit_path.read_text().splitlines())
+    started = datetime.fromisoformat(fields["started_utc"].replace("Z", "+00:00"))
+    finished = datetime.fromisoformat(fields["finished_utc"].replace("Z", "+00:00"))
+    acceptance = attempt / "ACCEPTANCE_022.json"
+    previous = json.loads(acceptance.read_bytes())
+    if int(fields["exit"]) == 0 or (attempt / "INFERENCE_022.json").exists():
+        raise ValueError("Previous result is not an eligible failed production attempt")
+    if formal_forwards != 4 or (attempt / "ROWS_022.jsonl").stat().st_size != 0:
+        raise ValueError("Prior first-quartet STOP evidence does not match the recovery contract")
+    stop = (attempt / "console.log").read_text()
+    if "arm_stats[arm], passes[arm] = score" not in stop or "must be a builtin numeric scalar" not in stop:
+        raise ValueError("Prior failure is not the reviewed first-quartet scorer interface exception")
+    return {
+        "exit_receipt": pin(exit_path),
+        "acceptance_receipt": pin(acceptance),
+        "trace": pin(attempt / "console.log"),
+        "rows": pin(attempt / "ROWS_022.jsonl"),
+        "formal_image_forwards": formal_forwards,
+        "engineering_image_forwards": previous["synthetic_detector_forwards"],
+        "charged_seconds_upper_bound": int((finished - started).total_seconds()) + 1,
+    }
+
+
 def freeze(args):
     if sys.executable != args.python:
         raise ValueError(f"Wrong Python interpreter: {sys.executable}")
+    prior = prior_attempt(args.prior_attempt, args.prior_formal_forwards)
+    charged = 0 if prior is None else prior["charged_seconds_upper_bound"]
+    if args.max_campaign_forwards not in (768, 772) or (args.max_campaign_forwards == 772 and prior is None):
+        raise ValueError("Invalid campaign forward budget")
+    if campaign_size(args.output.parent) >= STORAGE_LIMIT:
+        raise ValueError("Campaign disk budget exhausted")
     args.output.mkdir(exist_ok=False)
     release = args.output / "source_021"
     source_pin = copy_source(args.round_021 / "release-001" / "source", release)
@@ -110,7 +149,12 @@ def freeze(args):
         "max_synthetic_detector_forwards": 10,
         "warmup_rounds": WARMUP_ROUNDS,
         "detector_updates": 0,
-        "max_job_elapsed_seconds": WALL_LIMIT_SECONDS,
+        "max_campaign_gpu_seconds": WALL_LIMIT_SECONDS,
+        "max_job_elapsed_seconds": WALL_LIMIT_SECONDS - charged,
+        "prior_production": prior,
+        "max_campaign_formal_forwards": args.max_campaign_forwards,
+        "campaign_root": str(args.output.parent),
+        "max_pending_quartet_bytes": 2 * 1024 * 1024,
         "max_new_bytes": STORAGE_LIMIT,
         "policy": {
             "I": "021 Stage 7 canonical GPU bilinear antialias resize from original RGB",
@@ -140,6 +184,9 @@ def load_checked(contract_path):
         raise ValueError(f"Wrong Python interpreter: {sys.executable}")
     for key in ("source_021_manifest", "m1_ema", "demand_net", "sample", "access", "calibration"):
         verify(contract[key])
+    if contract["prior_production"] is not None:
+        for key in ("exit_receipt", "acceptance_receipt", "trace", "rows"):
+            verify(contract["prior_production"][key])
     for ref in contract["source_022"]:
         verify(ref)
     manifest = json.loads(Path(contract["source_021_manifest"]["path"]).read_bytes())
@@ -153,6 +200,9 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--python", required=True)
     parser.add_argument("--commit", required=True)
+    parser.add_argument("--prior-attempt", type=Path)
+    parser.add_argument("--prior-formal-forwards", type=int, default=0)
+    parser.add_argument("--max-campaign-forwards", type=int, default=768)
     for item in ("output", "round-021", "calibration", "images", "annotations", "demand"):
         parser.add_argument(f"--{item}", type=Path, required=True)
     freeze(parser.parse_args())
